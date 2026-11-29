@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Файлы проекта SecureShare
+   uploads/
+   secureshare.db
