@@ -4,7 +4,8 @@ import sqlite3
 import datetime
 import bcrypt
 import time
-from flask import Flask, request, jsonify, send_file, render_template_string, abort
+import mimetypes
+from flask import Flask, request, jsonify, send_file, render_template_string
 from apscheduler.schedulers.background import BackgroundScheduler
 from cryptography.fernet import Fernet
 from werkzeug.utils import secure_filename
@@ -12,10 +13,10 @@ from collections import defaultdict
 
 app = Flask(__name__)
 app.config['UPLOAD_FOLDER'] = 'uploads'
-app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 100 МБ лимит
+app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 100 МБ лимит (TC-02)
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
-# Генерация ключа шифрования
+# Генерация ключа шифрования (AES-256)
 ENCRYPTION_KEY = Fernet.generate_key()
 cipher_suite = Fernet(ENCRYPTION_KEY)
 
@@ -24,7 +25,7 @@ password_attempts = defaultdict(lambda: {'count': 0, 'blocked_until': 0})
 MAX_ATTEMPTS = 5
 BLOCK_DURATION = 900  # 15 минут в секундах
 
-# Инициализация БД с полем is_deleted
+# Инициализация БД с полем is_deleted (TC-10)
 def init_db():
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
@@ -42,20 +43,36 @@ init_db()
 def request_entity_too_large(error):
     return jsonify({"error": "Файл превышает максимальный размер 100 МБ"}), 413
 
-# HTML шаблоны
+# --- HTML Шаблоны ---
+
 UPLOAD_HTML = '''
 <!DOCTYPE html>
 <html>
-<head><title>SecureShare Upload</title></head>
+<head><title>SecureShare - Загрузка</title></head>
 <body>
-    <h2>Загрузить файл</h2>
+    <h2>Загрузить файл в SecureShare</h2>
     <form action="/upload" method="post" enctype="multipart/form-data">
         <input type="file" name="file" required><br><br>
         Пароль (необязательно): <input type="password" name="password"><br><br>
-        Срок жизни (секунд): <input type="number" name="ttl" value="3600" required><br><br>
+        Срок жизни (секунд): <input type="number" name="ttl" value="60" required><br><br>
         Лимит скачиваний: <input type="number" name="limit" value="5" required><br><br>
         <button type="submit">Создать ссылку</button>
     </form>
+</body>
+</html>
+'''
+
+SUCCESS_HTML = '''
+<!DOCTYPE html>
+<html>
+<head><title>Файл загружен</title></head>
+<body>
+    <h2>Файл успешно загружен!</h2>
+    <p>Ваша ссылка для скачивания (скопируйте или нажмите):</p>
+    <a href="{{ link }}" target="_blank" style="font-size: 20px; color: blue;">{{ link }}</a>
+    <p><i>Срок жизни: {{ ttl }} сек. Лимит скачиваний: {{ limit }}</i></p>
+    <br>
+    <a href="/">Загрузить ещё один файл</a>
 </body>
 </html>
 '''
@@ -75,6 +92,8 @@ PASSWORD_HTML = '''
 </html>
 '''
 
+# --- Маршруты ---
+
 @app.route('/')
 def index():
     return UPLOAD_HTML
@@ -92,12 +111,15 @@ def upload_file():
     if file.filename == '':
         return jsonify({"error": "Пустое имя файла"}), 400
 
+    # Генерация уникального токена (UUID v4)
     token = str(uuid.uuid4())
     
+    # Хэширование пароля (если задан)
     password_hash = None
     if password:
         password_hash = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
     
+    # Сохранение файла с шифрованием
     filename = secure_filename(file.filename)
     file_path = os.path.join(app.config['UPLOAD_FOLDER'], f"{token}_{filename}")
     
@@ -106,6 +128,7 @@ def upload_file():
     with open(file_path, 'wb') as f:
         f.write(encrypted_data)
     
+    # Запись в БД
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
     c.execute("INSERT INTO files (token, password_hash, created_at, ttl_seconds, download_limit, download_count, file_path, is_deleted) VALUES (?, ?, ?, ?, ?, 0, ?, 0)",
@@ -113,12 +136,9 @@ def upload_file():
     conn.commit()
     conn.close()
     
-    return jsonify({
-        "message": "Файл успешно загружен!",
-        "download_link": f"/d/{token}",
-        "ttl_seconds": ttl,
-        "download_limit": limit
-    })
+    # Возвращаем красивую страницу с кликабельной ссылкой
+    full_link = f"http://127.0.0.1:5000/d/{token}"
+    return render_template_string(SUCCESS_HTML, link=full_link, ttl=ttl, limit=limit)
 
 @app.route('/d/<token>', methods=['GET', 'POST'])
 def download_file(token):
@@ -138,6 +158,7 @@ def download_file(token):
     if not file_record:
         return jsonify({"error": "Файл не найден или срок истек"}), 404
     
+    # Распаковка кортежа
     fid, db_token, password_hash, created_at, ttl, limit, count, file_path, is_deleted = file_record
     
     # Проверка срока жизни (TC-06)
@@ -179,8 +200,19 @@ def download_file(token):
         encrypted_data = f.read()
     decrypted_data = cipher_suite.decrypt(encrypted_data)
     
+    # Определяем оригинальное имя файла и его MIME-тип
+    original_filename = os.path.basename(file_path).split('_', 1)[1]
+    mimetype = mimetypes.guess_type(original_filename)[0] or 'application/octet-stream'
+    
     from io import BytesIO
-    return send_file(BytesIO(decrypted_data), as_attachment=True, download_name=os.path.basename(file_path).split('_', 1)[1])
+    return send_file(
+        BytesIO(decrypted_data), 
+        as_attachment=True, 
+        download_name=original_filename,
+        mimetype=mimetype  # <-- Именно эта строка говорит браузеру, что это за файл!
+    )
+
+# --- Вспомогательные функции ---
 
 def delete_file(fid, file_path):
     # Удаляем физический файл
@@ -205,7 +237,7 @@ def cleanup_expired_files():
         created_dt = datetime.datetime.fromisoformat(created_at)
         if datetime.datetime.now() > created_dt + datetime.timedelta(seconds=ttl):
             delete_file(fid, file_path)
-            print(f"Файл {fid} удалён по истечении срока")
+            print(f"[Scheduler] Файл {fid} удалён по истечении срока")
     conn.close()
 
 scheduler = BackgroundScheduler()
