@@ -4,53 +4,45 @@ import sqlite3
 import datetime
 import bcrypt
 import time
-from flask import Flask, request, jsonify, send_file, render_template_string
+from flask import Flask, request, jsonify, send_file, render_template_string, abort
 from apscheduler.schedulers.background import BackgroundScheduler
 from cryptography.fernet import Fernet
 from werkzeug.utils import secure_filename
+from collections import defaultdict
 
 app = Flask(__name__)
 app.config['UPLOAD_FOLDER'] = 'uploads'
 app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 100 МБ лимит
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
+# Генерация ключа шифрования
 ENCRYPTION_KEY = Fernet.generate_key()
 cipher_suite = Fernet(ENCRYPTION_KEY)
 
-# Хранилище попыток ввода пароля: {ip: [(timestamp, token), ...]}
-password_attempts = {}
-BLOCK_LIMIT = 5
-BLOCK_TIME = 15 * 60  # 15 минут в секундах
+# Счётчик попыток ввода пароля по IP (для TC-09)
+password_attempts = defaultdict(lambda: {'count': 0, 'blocked_until': 0})
+MAX_ATTEMPTS = 5
+BLOCK_DURATION = 900  # 15 минут в секундах
 
+# Инициализация БД с полем is_deleted
 def init_db():
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
     c.execute('''CREATE TABLE IF NOT EXISTS files 
                  (id INTEGER PRIMARY KEY, token TEXT UNIQUE, password_hash TEXT, 
                   created_at TIMESTAMP, ttl_seconds INTEGER, download_limit INTEGER, 
-                  download_count INTEGER, file_path TEXT)''')
+                  download_count INTEGER, file_path TEXT, is_deleted INTEGER DEFAULT 0)''')
     conn.commit()
     conn.close()
 
 init_db()
 
-def get_client_ip():
-    return request.remote_addr
+# Обработчик ошибки превышения размера (TC-02)
+@app.errorhandler(413)
+def request_entity_too_large(error):
+    return jsonify({"error": "Файл превышает максимальный размер 100 МБ"}), 413
 
-def is_ip_blocked(ip):
-    if ip not in password_attempts:
-        return False
-    attempts = password_attempts[ip]
-    # Удаляем старые попытки (старше 15 минут)
-    now = time.time()
-    password_attempts[ip] = [(ts, tok) for ts, tok in attempts if now - ts < BLOCK_TIME]
-    return len(password_attempts[ip]) >= BLOCK_LIMIT
-
-def record_failed_attempt(ip, token):
-    if ip not in password_attempts:
-        password_attempts[ip] = []
-    password_attempts[ip].append((time.time(), token))
-
+# HTML шаблоны
 UPLOAD_HTML = '''
 <!DOCTYPE html>
 <html>
@@ -79,7 +71,6 @@ PASSWORD_HTML = '''
         <button type="submit">Скачать</button>
     </form>
     {% if error %}<p style="color:red;">{{ error }}</p>{% endif %}
-    {% if blocked %}<p style="color:red; font-weight:bold;">{{ blocked }}</p>{% endif %}
 </body>
 </html>
 '''
@@ -117,7 +108,7 @@ def upload_file():
     
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
-    c.execute("INSERT INTO files (token, password_hash, created_at, ttl_seconds, download_limit, download_count, file_path) VALUES (?, ?, ?, ?, ?, 0, ?)",
+    c.execute("INSERT INTO files (token, password_hash, created_at, ttl_seconds, download_limit, download_count, file_path, is_deleted) VALUES (?, ?, ?, ?, ?, 0, ?, 0)",
               (token, password_hash, datetime.datetime.now(), ttl, limit, file_path))
     conn.commit()
     conn.close()
@@ -131,74 +122,82 @@ def upload_file():
 
 @app.route('/d/<token>', methods=['GET', 'POST'])
 def download_file(token):
-    client_ip = get_client_ip()
+    client_ip = request.remote_addr
     
     # Проверка блокировки IP (TC-09)
-    if is_ip_blocked(client_ip):
-        return render_template_string(PASSWORD_HTML, token=token, error=None, 
-                                     blocked="Превышено количество попыток. Попробуйте через 15 минут"), 429
+    if password_attempts[client_ip]['blocked_until'] > time.time():
+        remaining = int(password_attempts[client_ip]['blocked_until'] - time.time())
+        return jsonify({"error": f"Превышено количество попыток. Попробуйте через {remaining} секунд"}), 429
     
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
-    c.execute("SELECT * FROM files WHERE token=?", (token,))
+    c.execute("SELECT * FROM files WHERE token=? AND is_deleted=0", (token,))
     file_record = c.fetchone()
     conn.close()
     
     if not file_record:
         return jsonify({"error": "Файл не найден или срок истек"}), 404
     
-    fid, db_token, password_hash, created_at, ttl, limit, count, file_path = file_record
+    fid, db_token, password_hash, created_at, ttl, limit, count, file_path, is_deleted = file_record
     
+    # Проверка срока жизни (TC-06)
     created_dt = datetime.datetime.fromisoformat(created_at)
     if datetime.datetime.now() > created_dt + datetime.timedelta(seconds=ttl):
         delete_file(fid, file_path)
-        return jsonify({"error": "Срок действия ссылки истек"}), 404
+        return jsonify({"error": "Файл недоступен. Срок жизни истёк"}), 404
         
+    # Проверка лимита скачиваний (TC-07)
     if count >= limit:
         delete_file(fid, file_path)
-        return jsonify({"error": "Лимит скачиваний исчерпан"}), 404
+        return jsonify({"error": "Лимит скачиваний достигнут"}), 404
 
+    # Проверка пароля (TC-04, TC-05, TC-09)
     if password_hash:
         if request.method == 'GET':
-            return render_template_string(PASSWORD_HTML, token=token, error=None, blocked=None)
+            return render_template_string(PASSWORD_HTML, token=token, error=None)
         elif request.method == 'POST':
             input_password = request.form.get('password').encode('utf-8')
             if not bcrypt.checkpw(input_password, password_hash):
-                # Записываем неудачную попытку (TC-05, TC-09)
-                record_failed_attempt(client_ip, token)
-                if is_ip_blocked(client_ip):
-                    return render_template_string(PASSWORD_HTML, token=token, error=None,
-                                                 blocked="Превышено количество попыток. Попробуйте через 15 минут"), 429
-                return render_template_string(PASSWORD_HTML, token=token, 
-                                             error="Неверный пароль!", blocked=None)
+                # Увеличиваем счётчик попыток
+                password_attempts[client_ip]['count'] += 1
+                
+                if password_attempts[client_ip]['count'] >= MAX_ATTEMPTS:
+                    password_attempts[client_ip]['blocked_until'] = time.time() + BLOCK_DURATION
+                    return jsonify({"error": "Превышено количество попыток. Попробуйте через 15 минут"}), 429
+                
+                return render_template_string(PASSWORD_HTML, token=token, error="Неверный пароль"), 401
     
+    # Увеличение счётчика скачиваний
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
     c.execute("UPDATE files SET download_count = download_count + 1 WHERE id=?", (fid,))
     conn.commit()
     conn.close()
     
+    # Дешифрование и отправка файла
     with open(file_path, 'rb') as f:
         encrypted_data = f.read()
     decrypted_data = cipher_suite.decrypt(encrypted_data)
     
     from io import BytesIO
-    return send_file(BytesIO(decrypted_data), as_attachment=True, 
-                    download_name=os.path.basename(file_path).split('_', 1)[1])
+    return send_file(BytesIO(decrypted_data), as_attachment=True, download_name=os.path.basename(file_path).split('_', 1)[1])
 
 def delete_file(fid, file_path):
+    # Удаляем физический файл
     if os.path.exists(file_path):
         os.remove(file_path)
+    # Помечаем запись в БД как удалённую (TC-10)
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
-    c.execute("DELETE FROM files WHERE id=?", (fid,))
+    c.execute("UPDATE files SET is_deleted = 1 WHERE id=?", (fid,))
     conn.commit()
     conn.close()
 
+# Планировщик автоудаления (TC-10)
 def cleanup_expired_files():
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
-    c.execute("SELECT id, file_path, created_at, ttl_seconds FROM files")
+    c.execute("SELECT id, file_path, created_at, ttl_seconds FROM files WHERE is_deleted=0")
     records = c.fetchall()
     
     for record in records:
@@ -206,6 +205,7 @@ def cleanup_expired_files():
         created_dt = datetime.datetime.fromisoformat(created_at)
         if datetime.datetime.now() > created_dt + datetime.timedelta(seconds=ttl):
             delete_file(fid, file_path)
+            print(f"Файл {fid} удалён по истечении срока")
     conn.close()
 
 scheduler = BackgroundScheduler()
