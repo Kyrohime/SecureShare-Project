@@ -195,7 +195,7 @@ def download_file(token):
     conn.commit()
     conn.close()
     
-    # Дешифрование и отправка файла
+    # Дешифрование файла
     with open(file_path, 'rb') as f:
         encrypted_data = f.read()
     decrypted_data = cipher_suite.decrypt(encrypted_data)
@@ -204,12 +204,15 @@ def download_file(token):
     original_filename = os.path.basename(file_path).split('_', 1)[1]
     mimetype = mimetypes.guess_type(original_filename)[0] or 'application/octet-stream'
     
+    # Отладочный вывод - посмотрите его в терминале!
+    print(f"[DEBUG] Имя файла: {original_filename}, MIME-тип: {mimetype}")
+    
     from io import BytesIO
     return send_file(
         BytesIO(decrypted_data), 
         as_attachment=True, 
         download_name=original_filename,
-        mimetype=mimetype  # <-- Именно эта строка говорит браузеру, что это за файл!
+        mimetype=mimetype
     )
 
 # --- Вспомогательные функции ---
