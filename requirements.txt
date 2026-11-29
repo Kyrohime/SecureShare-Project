@@ -1,0 +1,5 @@
+Flask==3.0.0
+APScheduler==3.10.4
+bcrypt==4.1.2
+cryptography==41.0.7
+Werkzeug==3.0.1
