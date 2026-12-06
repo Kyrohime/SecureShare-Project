@@ -13,12 +13,16 @@ from collections import defaultdict
 from io import BytesIO
 import mimetypes
 
-# --- Логирование ---
-logging.basicConfig(
-    filename='secureshare.log',
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
+# --- Логирование: app_logger пишет ТОЛЬКО в файл, werkzeug выводит в консоль как обычно ---
+app_logger = logging.getLogger('secureshare')
+app_logger.setLevel(logging.INFO)
+app_logger.propagate = False  # сообщения не уходят в root-логгер (не дублируются в консоль)
+
+file_handler = logging.FileHandler('secureshare.log', encoding='utf-8')
+file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+app_logger.addHandler(file_handler)
+
+# werkzeug НЕ трогаем — пусть сам выводит "* Running on http://127.0.0.1:5000" в консоль
 
 app = Flask(__name__)
 app.config['UPLOAD_FOLDER'] = 'uploads'
@@ -97,11 +101,12 @@ STYLES = '''
         color: #666;
         cursor: pointer;
         transition: 0.2s;
-        margin-bottom: 16px;
+        margin-bottom: 24px;
+        display: block;
     }
     .dropzone:hover, .dropzone.dragover { background: #e8e4ff; border-color: #8b7cf6; }
     .dropzone input[type=file] { display: none; }
-    .field { margin-bottom: 14px; }
+    .field { margin-bottom: 16px; margin-top: 8px; }
     .field label { display: block; font-size: 13px; color: #555; margin-bottom: 6px; }
     .field input, .field select {
         width: 100%;
@@ -310,15 +315,12 @@ def upload_file():
     ttl = int(request.form.get('ttl', 60))
     limit = int(request.form.get('limit', 5))
 
-    # Генерация уникального токена (UUID v4)
     token = str(uuid.uuid4())
     
-    # Хэширование пароля (если задан)
     password_hash = None
     if password:
         password_hash = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
     
-    # Сохранение файла с шифрованием
     filename = secure_filename(file.filename)
     file_path = os.path.join(app.config['UPLOAD_FOLDER'], f"{token}_{filename}")
     
@@ -327,7 +329,6 @@ def upload_file():
     with open(file_path, 'wb') as f:
         f.write(encrypted_data)
     
-    # Запись в БД
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
     c.execute("INSERT INTO files (token, password_hash, created_at, ttl_seconds, download_limit, download_count, file_path, is_deleted) VALUES (?, ?, ?, ?, ?, 0, ?, 0)",
@@ -335,12 +336,11 @@ def upload_file():
     conn.commit()
     conn.close()
     
-    # Определяем читаемое название срока
     ttl_labels = {60: '1 минуту', 3600: '1 час', 86400: '1 день', 604800: '1 неделю'}
     ttl_label = ttl_labels.get(ttl, f"{ttl} секунд")
     
     full_link = f"http://127.0.0.1:5000/d/{token}"
-    logging.info(f"Файл загружен: {filename}, токен: {token[:8]}, TTL: {ttl}")
+    app_logger.info(f"Файл загружен: {filename}, токен: {token[:8]}, TTL: {ttl}")
     
     return render_template_string(SUCCESS_PAGE, link=full_link, ttl_label=ttl_label, limit=limit)
 
@@ -348,7 +348,6 @@ def upload_file():
 def download_file(token):
     client_ip = request.remote_addr
     
-    # Проверка блокировки IP (TC-09)
     if password_attempts[client_ip]['blocked_until'] > time.time():
         remaining = int(password_attempts[client_ip]['blocked_until'] - time.time())
         return render_template_string(ERROR_PAGE, 
@@ -366,10 +365,8 @@ def download_file(token):
                                       title="Файл недоступен",
                                       message="Файл не найден или срок его хранения истёк"), 404
     
-    # Распаковка кортежа
     fid, db_token, password_hash, created_at, ttl, limit, count, file_path, is_deleted = file_record
     
-    # Проверка срока жизни (TC-06)
     created_dt = datetime.datetime.fromisoformat(created_at)
     if datetime.datetime.now() > created_dt + datetime.timedelta(seconds=ttl):
         delete_file(fid, file_path)
@@ -377,23 +374,20 @@ def download_file(token):
                                       title="Файл недоступен",
                                       message="Файл недоступен. Срок жизни истёк"), 404
         
-    # Проверка лимита скачиваний (TC-07)
     if count >= limit:
         delete_file(fid, file_path)
         return render_template_string(ERROR_PAGE, 
                                       title="Файл недоступен",
                                       message="Лимит скачиваний достигнут"), 404
 
-    # Проверка пароля (TC-04, TC-05, TC-09)
     if password_hash:
         if request.method == 'GET':
             return render_template_string(PASSWORD_PAGE, token=token, error=None)
         elif request.method == 'POST':
             input_password = request.form.get('password', '').encode('utf-8')
             if not bcrypt.checkpw(input_password, password_hash):
-                # Увеличиваем счётчик попыток
                 password_attempts[client_ip]['count'] += 1
-                logging.warning(f"Неверный пароль для токена {token[:8]} с IP {client_ip}")
+                app_logger.warning(f"Неверный пароль для токена {token[:8]} с IP {client_ip}")
                 
                 if password_attempts[client_ip]['count'] >= MAX_ATTEMPTS:
                     password_attempts[client_ip]['blocked_until'] = time.time() + BLOCK_DURATION
@@ -403,28 +397,23 @@ def download_file(token):
                 
                 return render_template_string(PASSWORD_PAGE, token=token, error="Неверный пароль"), 401
     elif request.method == 'GET':
-        # Файл без пароля - показываем кнопку скачивания
         return render_template_string(DOWNLOAD_PAGE, token=token)
     
-    # Увеличение счётчика скачиваний
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
     c.execute("UPDATE files SET download_count = download_count + 1 WHERE id=?", (fid,))
     conn.commit()
     conn.close()
     
-    # Дешифрование и отправка файла
     with open(file_path, 'rb') as f:
         encrypted_data = f.read()
     decrypted_data = cipher_suite.decrypt(encrypted_data)
     
-    # Определяем оригинальное имя файла и MIME-тип
     original_filename = os.path.basename(file_path).split('_', 1)[1]
     mimetype = mimetypes.guess_type(original_filename)[0] or 'application/octet-stream'
     
-    logging.info(f"Файл скачан: {original_filename}, токен: {token[:8]}")
+    app_logger.info(f"Файл скачан: {original_filename}, токен: {token[:8]}")
     
-    from io import BytesIO
     return send_file(
         BytesIO(decrypted_data), 
         as_attachment=True, 
@@ -435,18 +424,15 @@ def download_file(token):
 # --- Вспомогательные функции ---
 
 def delete_file(fid, file_path):
-    # Удаляем физический файл
     if os.path.exists(file_path):
         os.remove(file_path)
-    # Помечаем запись в БД как удалённую (TC-10)
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
     c.execute("UPDATE files SET is_deleted = 1 WHERE id=?", (fid,))
     conn.commit()
     conn.close()
-    logging.info(f"Файл {fid} удалён (is_deleted=1)")
+    app_logger.info(f"Файл {fid} удалён (is_deleted=1)")
 
-# Планировщик автоудаления (TC-10)
 def cleanup_expired_files():
     conn = sqlite3.connect('secureshare.db')
     c = conn.cursor()
@@ -458,7 +444,6 @@ def cleanup_expired_files():
         created_dt = datetime.datetime.fromisoformat(created_at)
         if datetime.datetime.now() > created_dt + datetime.timedelta(seconds=ttl):
             delete_file(fid, file_path)
-            print(f"[Scheduler] Файл {fid} удалён по истечении срока")
     conn.close()
 
 scheduler = BackgroundScheduler()
